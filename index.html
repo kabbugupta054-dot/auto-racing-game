@@ -1,1 +1,1319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>Highway Race</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { width: 100%; height: 100%; overflow: hidden; background: #101530;
+    font-family: system-ui, sans-serif; touch-action: none;
+    user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  canvas { display: block; }
+  #hud { position: fixed; top: calc(10px + env(safe-area-inset-top)); left: 10px; right: 10px;
+    display: flex; justify-content: space-between; gap: 6px; pointer-events: none; }
+  .chip { background: rgba(20,28,40,.75); color: #fff; border-radius: 10px; padding: 6px 10px;
+    font-weight: 700; font-size: 15px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  #sky { position: fixed; top: calc(48px + env(safe-area-inset-top)); left: 10px; color: #fff;
+    font-size: 11px; opacity: .65; pointer-events: none; }
+  #count { position: fixed; top: 28%; width: 100%; text-align: center; font-size: 80px; font-weight: 900;
+    color: #fff; text-shadow: 0 3px 0 #1b2430; pointer-events: none; }
+  #panel { position: fixed; inset: 0; display: flex; align-items: center; justify-content: center;
+    background: rgba(10,18,30,.35); z-index: 3; }
+  #box { background: #fff; color: #1b2430; border-radius: 16px; padding: 22px; width: min(320px, 90vw); text-align: center; }
+  #box h1 { font-size: 26px; margin-bottom: 8px; }
+  #box p { margin-bottom: 16px; line-height: 1.45; }
+  #go { border: 0; border-radius: 10px; background: #e0432f; color: #fff; font-size: 18px; font-weight: 800; padding: 12px 30px; }
+  .pad { position: fixed; bottom: calc(14px + env(safe-area-inset-bottom)); display: none; gap: 10px; z-index: 2; }
+  #steer { left: 12px; }
+  #pedals { right: 12px; }
+  .btn { width: clamp(62px, 19vw, 86px); height: clamp(62px, 19vw, 86px); border-radius: 50%;
+    border: 2px solid #fff; background: rgba(20,28,40,.55); color: #fff; font-size: 17px; font-weight: 800; touch-action: none; }
+  .btn.on { background: rgba(224,67,47,.9); }
+  body.touch .pad { display: flex; }
+  #fx { position: fixed; top: calc(48px + env(safe-area-inset-top)); right: 10px; z-index: 4; border: 0; cursor: pointer; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <div class="chip" id="pos">Place 4/4</div>
+  <div class="chip" id="dist">2000 m</div>
+  <div class="chip" id="speed">0 km/h</div>
+</div>
+<div id="sky">Sky: loading…</div>
+<button class="chip" id="fx">Speed FX: on</button>
+<div id="count"></div>
+<div class="pad" id="steer">
+  <button class="btn" data-key="left" aria-label="Steer left">◀</button>
+  <button class="btn" data-key="right" aria-label="Steer right">▶</button>
+</div>
+<div class="pad" id="pedals">
+  <button class="btn" data-key="down">BRAKE</button>
+  <button class="btn" data-key="up">GAS</button>
+</div>
+<div id="panel">
+  <div id="box">
+    <h1 id="title">Highway Race</h1>
+    <p id="text">You drive the red car. First to 2000 m wins.<br>Arrow keys or touch buttons.</p>
+    <button id="go">Start</button>
+  </div>
+</div>
 
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+
+<script type="module">
+// =====================================================================
+//  PUT YOUR OWN HDRI HERE
+//  Copy your .hdr file next to this HTML file and write its name below,
+//  for example:  const MY_HDR = 'my-sky.hdr';
+//  Browsers block local files when a page is opened by double-click,
+//  so run a small server in that folder:  python -m http.server
+//  then open  http://localhost:8000/highway-race.html
+const MY_HDR = '';
+const EXPOSURE = 0.55;        // lower = darker scene
+const NEON_POWER = 2.2;       // neon light on the road
+const NEON_REACH = 2.0;       // metres from the car where that light reaches zero
+const BLOOM = 0.9;            // glow around the neon tubes, 0 = off
+// =====================================================================
+
+// used when MY_HDR is empty or fails to load, tried in this order
+const HDR_BASE = 'https://cdn.jsdelivr.net/gh/mrdoob/three.js@r160/examples/textures/equirectangular/';
+const DEFAULT_HDRS = [HDR_BASE + 'moonless_golf_1k.hdr', HDR_BASE + 'venice_sunset_1k.hdr'];
+
+const $ = id => document.getElementById(id);
+
+let THREE, RGBELoader, mergeGeometries, toCreasedNormals;
+try {
+  THREE = await import('three');
+  ({ RGBELoader } = await import('three/addons/loaders/RGBELoader.js'));
+  ({ mergeGeometries, toCreasedNormals } = await import('three/addons/utils/BufferGeometryUtils.js'));
+} catch (e) {
+  $('text').textContent = 'Three.js could not load. Check your internet connection and reload.';
+  $('go').style.display = 'none';
+  throw e;
+}
+
+const RACE = 2000;            // metres
+const LANES = [-4, 0, 4];     // lane centres
+const EDGE = 5.9;             // furthest a car centre can go
+const STEP = 1 / 120;         // physics step
+
+// ---------- scene ----------
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+document.body.prepend(renderer.domElement);
+
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = EXPOSURE;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0x4a3b55, 70, 400);   // light haze towards the horizon
+
+const camera = new THREE.PerspectiveCamera(60, 1, 0.1, 600);
+
+// most light comes from the HDRI; this only stops the road going pitch black
+scene.add(new THREE.HemisphereLight(0x8899cc, 0x221a18, 0.5));
+
+// ---------- sky ----------
+function useSky(texture) {
+  texture.mapping = THREE.EquirectangularReflectionMapping;
+  scene.background = texture;     // what you see
+  scene.environment = texture;    // what lights and reflects on things
+}
+
+// simple dusk gradient, shown while loading or if no HDR can be loaded
+function gradientSky() {
+  const c = document.createElement('canvas');
+  c.width = 16; c.height = 256;
+  const g = c.getContext('2d');
+  const grad = g.createLinearGradient(0, 0, 0, 256);
+  [[0, '#070b1f'], [0.3, '#1c2452'], [0.44, '#6a4a7a'], [0.5, '#e8875a'], [0.54, '#2a2230'], [1, '#0c0b10']]
+    .forEach(([at, col]) => grad.addColorStop(at, col));
+  g.fillStyle = grad;
+  g.fillRect(0, 0, 16, 256);
+  const t = new THREE.CanvasTexture(c);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+}
+useSky(gradientSky());
+
+// colour the fog like the HDR's horizon, so the road fades into the sky
+function matchFog(texture) {
+  const { data, width, height } = texture.image;
+  const start = Math.floor(height * 0.48) * width * 4;
+  const sum = [0, 0, 0];
+  for (let x = 0; x < width; x++)
+    for (let k = 0; k < 3; k++)
+      sum[k] += Math.min(3, THREE.DataUtils.fromHalfFloat(data[start + x * 4 + k]));
+  const [r, g, b] = sum.map(v => {       // same tone curve as the renderer, roughly
+    const c = v / width * EXPOSURE / 0.6;
+    return Math.max(0, Math.min(1, (c * (c + 0.0245786) - 0.000090537) / (c * (0.983729 * c + 0.432951) + 0.238081)));
+  });
+  scene.fog.color.setRGB(r, g, b);
+}
+
+function loadSky(urls) {
+  if (!urls.length) { $('sky').textContent = 'Sky: built-in gradient (no HDR loaded)'; return; }
+  const [url, ...rest] = urls;
+  new RGBELoader().load(url, texture => {
+    useSky(texture);
+    matchFog(texture);
+    $('sky').textContent = 'Sky: ' + url.split('/').pop();
+  }, undefined, () => loadSky(rest));
+}
+loadSky([MY_HDR, ...DEFAULT_HDRS].filter(Boolean));
+
+let baseFov = 60, widen = 0;
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.fov = baseFov = w < h ? 75 : 60;   // wider view on upright phones
+  camera.updateProjectionMatrix();
+}
+addEventListener('resize', resize);
+resize();
+
+const mat = (color, roughness = 0.9, metalness = 0) => new THREE.MeshStandardMaterial({ color, roughness, metalness });
+const glow = color => new THREE.MeshBasicMaterial({ color, toneMapped: false });   // looks switched on
+
+function box(w, h, d, material, x, y, z, parent) {
+  const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, d), material);
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+
+// ---------- ground and road (these follow the player) ----------
+const ground = new THREE.Group();
+scene.add(ground);
+box(600, 0.1, 900, mat(0x6fae4e), 0, -0.2, -300, ground);   // grass
+// (asphalt and lane paint are built in the "road" section below)
+for (const x of [-7.3, 7.3]) box(0.15, 0.35, 900, mat(0xc5ccd3, 0.35, 0.8), x, 0.75, -300, ground); // guardrails
+
+// ---------- road: asphalt maps, paint, cracks, tyre marks, wet patches ----------
+const WETNESS = 0.5;          // 0 = dry road, 1 = very wet
+const TEX = 512;              // texture size; one asphalt tile covers 4 x 4 m
+
+// repeatable random numbers, so the road looks the same on every load
+let seed = 7;
+const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+
+// smooth noise that wraps at the texture edges (cells must divide TEX)
+function tileNoise(cells) {
+  const g = Float32Array.from({ length: cells * cells }, rand);
+  const out = new Float32Array(TEX * TEX);
+  const s = t => t * t * (3 - 2 * t);
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const fx = x / TEX * cells, fy = y / TEX * cells;
+    const ix = Math.floor(fx), iy = Math.floor(fy), tx = s(fx - ix), ty = s(fy - iy);
+    const at = (i, j) => g[(j % cells) * cells + (i % cells)];
+    const a = at(ix, iy) + (at(ix + 1, iy) - at(ix, iy)) * tx;
+    const b = at(ix, iy + 1) + (at(ix + 1, iy + 1) - at(ix, iy + 1)) * tx;
+    out[y * TEX + x] = a + (b - a) * ty;
+  }
+  return out;
+}
+const wrap = v => (v + TEX) % TEX;
+
+// stamp a soft dot, wrapping round the edges
+function dot(buf, cx, cy, r, value) {
+  for (let y = Math.floor(cy - r - 1); y <= cy + r + 1; y++)
+    for (let x = Math.floor(cx - r - 1); x <= cx + r + 1; x++) {
+      const a = clamp01(r + 0.5 - Math.hypot(x - cx, y - cy));
+      const i = wrap(y) * TEX + wrap(x);
+      buf[i] = Math.max(buf[i], a * value);
+    }
+}
+function clamp01(v) { return Math.max(0, Math.min(1, v)); }
+
+function texture(data, srgb) {
+  const t = new THREE.DataTexture(data, TEX, TEX, THREE.RGBAFormat);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.magFilter = THREE.LinearFilter;
+  t.minFilter = THREE.LinearMipmapLinearFilter;
+  t.generateMipmaps = true;
+  t.anisotropy = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+  if (srgb) t.colorSpace = THREE.SRGBColorSpace;
+  t.needsUpdate = true;
+  return t;
+}
+
+// turn a height field into a tangent space normal map (extra = a mask for the blue channel)
+function normalsFrom(h, strength, mask) {
+  const data = new Uint8Array(TEX * TEX * 4);
+  for (let y = 0; y < TEX; y++) for (let x = 0; x < TEX; x++) {
+    const i = y * TEX + x;
+    const dx = (h[y * TEX + wrap(x + 1)] - h[y * TEX + wrap(x - 1)]) * strength;
+    const dy = (h[wrap(y + 1) * TEX + x] - h[wrap(y - 1) * TEX + x]) * strength;
+    const len = Math.hypot(dx, dy, 1);
+    data[i * 4] = (-dx / len * 0.5 + 0.5) * 255;
+    data[i * 4 + 1] = (-dy / len * 0.5 + 0.5) * 255;
+    data[i * 4 + 2] = mask ? mask[i] * 255 : (1 / len * 0.5 + 0.5) * 255;
+    data[i * 4 + 3] = 255;
+  }
+  return data;
+}
+
+function asphaltMaps() {
+  // height: small stones set in tar
+  const height = new Float32Array(TEX * TEX), tone = new Float32Array(TEX * TEX).fill(0.5);
+  const fine = tileNoise(256), mid = tileNoise(64), broad = tileNoise(8);
+  for (let n = 0; n < 9000; n++) {
+    const cx = rand() * TEX, cy = rand() * TEX, r = 1 + rand() * rand() * 4;
+    const top = 0.45 + rand() * 0.55, shade = rand();
+    for (let y = Math.floor(cy - r); y <= cy + r; y++) for (let x = Math.floor(cx - r); x <= cx + r; x++) {
+      const d = Math.hypot(x - cx, y - cy) / r;
+      if (d >= 1) continue;
+      const i = wrap(y) * TEX + wrap(x), v = top * Math.sqrt(1 - d * d);
+      if (v > height[i]) { height[i] = v; tone[i] = shade; }
+    }
+  }
+  const color = new Uint8Array(TEX * TEX * 4), rough = new Uint8Array(TEX * TEX * 4);
+  for (let i = 0; i < TEX * TEX; i++) {
+    height[i] = height[i] * 0.75 + fine[i] * 0.15 + mid[i] * 0.1;
+    const stone = clamp01((height[i] - 0.2) * 2.5);
+    const v = 50 + stone * (8 + tone[i] * 48) + (fine[i] - 0.5) * 24 + (broad[i] - 0.5) * 10;
+    color.set([v, v * 1.02, v * 1.07, height[i] * 255], i * 4);     // alpha = height
+    const r = (0.92 - stone * 0.2 + (mid[i] - 0.5) * 0.15) * 255;
+    rough.set([r, r, r, 255], i * 4);
+  }
+  return {
+    color: texture(color, true),
+    normal: texture(normalsFrom(height, 2.2)),
+    rough: texture(rough)
+  };
+}
+
+function crackMap() {
+  const mask = new Float32Array(TEX * TEX);
+  function crack(x, y, angle, length, width) {
+    for (let n = 0; n < length; n++) {
+      angle += (rand() - 0.5) * 0.55;
+      x += Math.cos(angle); y += Math.sin(angle);
+      const taper = Math.min(1, (length - n) / 60);
+      dot(mask, x, y, width * taper * (0.6 + rand() * 0.7), 0.5 + 0.5 * taper);
+      if (width > 0.8 && rand() < 0.012)
+        crack(x, y, angle + (rand() < 0.5 ? -1.1 : 1.1), (length - n) * 0.5, width * 0.6);
+    }
+  }
+  for (let n = 0; n < 7; n++)
+    crack(rand() * TEX, rand() * TEX, rand() * 6.28, 150 + rand() * 280, 1.2 + rand() * 1.1);
+  return texture(normalsFrom(mask.map(v => -v), 1.6, mask));
+}
+
+const asphalt = asphaltMaps();
+const carLights = [0, 1, 2, 3].map(() => new THREE.Vector2());   // x, z of each car
+
+const brakeLevel = [0, 0, 0, 0];  // 0..1, how brightly each car's brake lights are on
+
+// ---------- neon underglow: light on the road ----------
+const CAR_COLORS = [0xe0432f, 0x2f6fe0, 0xf2b705, 0x2fa36b];
+const neonColors = CAR_COLORS.map(hex => {    // same hue as the paint, fully saturated
+  const hsl = new THREE.Color(hex).getHSL({}, THREE.SRGBColorSpace);
+  return new THREE.Color().setHSL(hsl.h, 1, 0.52, THREE.SRGBColorSpace);
+});
+const neonUniforms = { uCars: { value: carLights }, uNeon: { value: neonColors },
+  uNeonPower: { value: NEON_POWER }, uNeonReach: { value: NEON_REACH } };
+
+const neonHead = `
+  uniform vec2 uCars[4];
+  uniform vec3 uNeon[4];
+  uniform float uNeonPower, uNeonReach;
+
+  // 1 under the car, exactly 0 at uNeonReach metres outside it
+  float neonFade(vec2 p, vec2 car) {
+    float d = length(max(abs(p - car) - vec2(0.95, 1.95), 0.0));
+    float f = clamp(1.0 - d / uNeonReach, 0.0, 1.0);
+    return f * f;
+  }
+  vec3 neonLight(vec2 p) {
+    vec3 sum = vec3(0.0);
+    for (int i = 0; i < 4; i++) sum += uNeon[i] * neonFade(p, uCars[i]);
+    return sum * uNeonPower;
+  }
+`;
+
+// for the start and finish squares, which lie on top of the road
+function neonLit(material) {
+  material.onBeforeCompile = shader => {
+    Object.assign(shader.uniforms, neonUniforms);
+    shader.vertexShader = 'varying vec3 vNeonPos;\n' + shader.vertexShader.replace('#include <begin_vertex>',
+      '#include <begin_vertex>\n  vNeonPos = (modelMatrix * vec4(position, 1.0)).xyz;');
+    shader.fragmentShader = 'varying vec3 vNeonPos;\n' + neonHead + shader.fragmentShader.replace('#include <opaque_fragment>',
+      'outgoingLight += neonLight(vNeonPos.xz) * (diffuseColor.rgb * 0.8 + 0.05);\n#include <opaque_fragment>');
+  };
+  return material;
+}
+
+const roadMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 1, metalness: 0 });
+roadMat.onBeforeCompile = shader => {
+  Object.assign(shader.uniforms, {
+    uColor: { value: asphalt.color }, uNormal: { value: asphalt.normal },
+    uRough: { value: asphalt.rough }, uCrack: { value: crackMap() },
+    uWetness: { value: WETNESS }, ...neonUniforms, uBrake: { value: brakeLevel }
+  });
+  shader.vertexShader = 'varying vec3 vRoad;\n' + shader.vertexShader.replace('#include <begin_vertex>',
+    '#include <begin_vertex>\n  vRoad = (modelMatrix * vec4(position, 1.0)).xyz;');
+
+  const head = `
+  varying vec3 vRoad;
+  uniform sampler2D uColor, uNormal, uRough, uCrack;
+  uniform float uWetness;
+  uniform float uBrake[4];
+  ${neonHead}
+
+  float hash(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+  }
+  float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x),
+               mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+  }
+  // soft-edged stripe: 1 where d < half
+  float stripe(float d, float half_) {
+    float a = max(fwidth(d), 0.001);
+    return 1.0 - smoothstep(half_ - a, half_ + a, d);
+  }
+  // skid marks: each 37 m stretch gets its own random pair, or none
+  float skid(vec2 p, float shift) {
+    float z = p.y + shift;
+    float id = floor(z / 37.0), t = fract(z / 37.0);
+    vec2 s = vec2(id, shift);
+    float on = step(0.35, hash(s + 1.0));
+    float lane = (floor(hash(s + 2.0) * 3.0) - 1.0) * 4.0;
+    float bend = (hash(s + 3.0) - 0.5) * 3.0;
+    float centre = lane + (hash(s + 4.0) - 0.5) + bend * t * t;
+    float ends = smoothstep(0.05, 0.3, t) * (1.0 - smoothstep(0.75, 0.95, t));
+    float d = abs(abs(p.x - centre) - 0.92);
+    return on * ends * stripe(d, 0.17) * (0.55 + 0.45 * noise(vec2(p.x * 22.0, p.y * 0.7)));
+  }
+  float blob(vec2 d, vec2 size) { d /= size; return exp(-dot(d, d)); }
+
+  // lamp heads and tail lights mirrored in the surface
+  vec3 mirrored(vec3 P, vec3 R, float rough) {
+    vec3 sum = vec3(0.0);
+    if (R.y < 0.02) return sum;
+    float t = (6.9 - P.y) / R.y;
+    vec2 hit = P.xz + R.xz * t;
+    float dz = mod(hit.y + 15.0, 30.0) - 15.0;     // lamps stand every 30 m
+    vec2 size = vec2(0.3, 0.35) + t * vec2(0.004 + rough * 0.05, 0.025 + rough * 0.2);
+    sum += vec3(1.0, 0.68, 0.33) * 9.0 * blob(vec2(abs(hit.x) - 6.8, dz), size);
+    if (R.z < -0.01) for (int i = 0; i < 4; i++) {
+      float tc = (uCars[i].y + 2.14 - P.z) / R.z;
+      if (tc <= 0.0) continue;
+      vec3 h = P + R * tc;
+      vec2 d = vec2(abs(h.x - uCars[i].x) - 0.55, h.y - 0.73);
+      sum += vec3(1.0, 0.06, 0.03) * (5.0 + 12.0 * uBrake[i]) * blob(d, vec2(0.2, 0.14) + tc * rough * vec2(0.1, 0.5));
+    }
+    return sum;
+  }
+
+  // the neon tubes mirrored in the water
+  vec3 neonMirror(vec3 P, vec3 R, float rough) {
+    vec3 sum = vec3(0.0);
+    if (R.y < 0.02) return sum;
+    float t = (0.11 - P.y) / R.y;
+    vec2 hit = P.xz + R.xz * t;
+    float width = 0.09 + t * (0.05 + rough * 0.5);
+    for (int i = 0; i < 4; i++) {
+      vec2 q = abs(hit - uCars[i]) - vec2(1.04, 2.02);
+      float d = abs(length(max(q, 0.0)) + min(max(q.x, q.y), 0.0)) / width;   // to the tube loop
+      sum += uNeon[i] * exp(-d * d) * neonFade(P.xz, uCars[i]);
+    }
+    return sum * uNeonPower;
+  }
+  `;
+
+  // work out every surface property once, before lighting uses them
+  const surface = `
+  vec2 p = vRoad.xz;                       // world metres, so nothing slides with the car
+
+  // hide the tiling: blend between randomly shifted copies of the asphalt
+  vec2 uv = p / 4.0, gx = dFdx(uv), gy = dFdy(uv);
+  float k = noise(p * 0.3) * 8.0;
+  float ia = floor(k), mixK = smoothstep(0.2, 0.8, fract(k));
+  vec2 oa = vec2(hash(vec2(ia, 1.0)), hash(vec2(ia, 2.0)));
+  vec2 ob = vec2(hash(vec2(ia + 1.0, 1.0)), hash(vec2(ia + 1.0, 2.0)));
+  #define TILE(map) mix(textureGrad(map, uv + oa, gx, gy), textureGrad(map, uv + ob, gx, gy), mixK)
+  vec4 base = TILE(uColor);
+  vec3 nt = TILE(uNormal).xyz * 2.0 - 1.0;
+  float rough = TILE(uRough).g;
+  float h = base.a;
+  vec3 albedo = base.rgb;
+
+  // large light and dark areas, plus a few newer repair patches
+  albedo *= 0.75 + 0.5 * noise(p * vec2(0.35, 0.11) + 4.0);
+  albedo *= 1.0 - 0.35 * smoothstep(0.68, 0.70, noise(p * vec2(0.5, 0.12) + 31.0));
+
+  // cracks: only in some areas, warped so no two look alike
+  vec2 cuv = p / 6.3 + vec2(noise(p * 0.21), noise(p * 0.21 + 9.0)) * 0.6;
+  vec4 cr = texture2D(uCrack, cuv);
+  float cracked = smoothstep(0.42, 0.62, noise(p * vec2(0.22, 0.13) + 17.0));
+  float crackAmt = cr.b * cracked;
+  nt.xy += (cr.xy * 2.0 - 1.0) * cracked * 1.3;
+
+  // rubber polished into the wheel paths of each lane
+  float lx = abs(mod(p.x + 2.0, 4.0) - 2.0);
+  float track = exp(-pow((lx - 0.95) / 0.3, 2.0)) * step(abs(p.x), 6.0);
+  float rubber = track * (0.15 + 0.3 * noise(p * vec2(3.0, 0.06)));
+  float marks = max(skid(p, 0.0), skid(p, 19.0));
+  albedo *= (1.0 - rubber) * (1.0 - 0.82 * marks);
+  rough = mix(rough, 0.55, max(rubber, marks));
+
+  // lane paint: two dashed lines and two solid edges, chipped and faded
+  float dash = stripe(abs(abs(p.x) - 2.0), 0.09) * stripe(abs(mod(p.y + 5.0, 10.0) - 5.0), 2.0);
+  float edge = stripe(abs(abs(p.x) - 6.2), 0.09);
+  float chips = noise(p * 9.0) * 0.55 + noise(p * 2.3) * 0.45 + (h - 0.5) * -0.45;
+  float fadeAmt = noise(p * vec2(0.4, 0.15) + 51.0);
+  float paint = max(dash, edge) * smoothstep(0.22, 0.34, chips - fadeAmt * 0.18 + 0.08);
+  paint *= (1.0 - smoothstep(0.1, 0.4, crackAmt)) * (1.0 - 0.6 * marks);
+  albedo = mix(albedo, vec3(0.62, 0.6, 0.54) * (0.65 + 0.35 * h) * (1.0 - 0.35 * fadeAmt), paint);
+  rough = mix(rough, 0.45, paint);
+
+  albedo *= 1.0 - 0.8 * crackAmt;
+
+  // water collects in broad patches and fills the low spots first
+  float pool = noise(p * vec2(0.28, 0.09) + 73.0) * 0.72 + noise(p * 0.8 + 11.0) * 0.28
+             - (h - 0.45) * 0.14 + crackAmt * 0.12 + track * 0.05;
+  float level = 1.0 - uWetness * 0.8;
+  float damp = smoothstep(level - 0.1, level + 0.03, pool);
+  float wet = smoothstep(level, level + 0.07, pool);
+  albedo *= 1.0 - 0.5 * damp;
+  rough = mix(mix(rough, 0.35, damp * 0.7), 0.06, wet);
+
+  // normal map -> world space (x stays x, map "up" is world y)
+  vec3 nw = normalize(vec3(nt.x, max(nt.z, 0.2), nt.y));
+  nw = normalize(mix(nw, vec3(0.0, 1.0, 0.0), wet * 0.97));   // water is flat
+  `;
+
+  shader.fragmentShader = head + shader.fragmentShader
+    .replace('#include <map_fragment>', surface + '\n  diffuseColor.rgb = albedo;')
+    .replace('#include <roughnessmap_fragment>', 'float roughnessFactor = rough;')
+    .replace('#include <normal_fragment_maps>', 'normal = normalize((viewMatrix * vec4(nw, 0.0)).xyz);')
+    .replace('#include <lights_fragment_end>',   // the lamp mirror below replaces glints on water
+      '#include <lights_fragment_end>\n  reflectedLight.directSpecular *= 1.0 - wet;')
+    .replace('#include <opaque_fragment>', `
+      vec3 view = normalize(vRoad - cameraPosition);
+      float fres = 0.04 + 0.96 * pow(1.0 - clamp(dot(-view, nw), 0.0, 1.0), 5.0);
+      outgoingLight += mirrored(vRoad, reflect(view, nw), rough) * (0.03 + 0.97 * wet * wet) * (0.25 + fres);
+      vec3 neon = neonLight(vRoad.xz);
+      outgoingLight += neon * (albedo * 2.5 + 0.07);                     // light on the asphalt
+      outgoingLight += neon * wet * (0.25 + fres);                       // sheen on wet patches
+      outgoingLight += neonMirror(vRoad, reflect(view, nw), rough) * wet * 2.0;
+      #include <opaque_fragment>`);
+};
+
+const road = new THREE.Mesh(new THREE.PlaneGeometry(15, 900).rotateX(-Math.PI / 2), roadMat);
+road.position.set(0, 0, -300);
+ground.add(road);
+
+// ---------- repeating scenery: rail posts, street lamps ----------
+const PERIOD = 30;
+const scenery = new THREE.Group();
+scene.add(scenery);
+
+function repeat(geometry, material, positions) {
+  const mesh = new THREE.InstancedMesh(geometry, material, positions.length);
+  const m = new THREE.Matrix4();
+  positions.forEach((p, i) => mesh.setMatrixAt(i, m.makeTranslation(p[0], p[1], p[2])));
+  mesh.frustumCulled = false;
+  scenery.add(mesh);
+}
+function row(xs, y, spacing) {
+  const out = [];
+  for (let z = 60; z > -420; z -= spacing) for (const x of xs) out.push([x, y, z]);
+  return out;
+}
+repeat(new THREE.BoxGeometry(0.15, 0.9, 0.15), mat(0x8a929b), row([-7.4, 7.4], 0.4, 5));
+repeat(new THREE.CylinderGeometry(0.12, 0.18, 7, 8), mat(0x59636e), row([-8.6, 8.6], 3.5, PERIOD));
+repeat(new THREE.BoxGeometry(2, 0.14, 0.14), mat(0x59636e), row([-7.7, 7.7], 7, PERIOD));
+repeat(new THREE.BoxGeometry(0.7, 0.2, 0.4), glow(0xffe6ad), row([-6.8, 6.8], 6.9, PERIOD));
+
+// ---------- street lamp light ----------
+// soft round spot, used for the halo around each lamp and the pool on the road
+const spot = document.createElement('canvas');
+spot.width = spot.height = 64;
+const sg = spot.getContext('2d');
+const fade = sg.createRadialGradient(32, 32, 0, 32, 32, 32);
+fade.addColorStop(0, 'rgba(255,255,255,1)');
+fade.addColorStop(0.4, 'rgba(255,255,255,0.4)');
+fade.addColorStop(1, 'rgba(255,255,255,0)');
+sg.fillStyle = fade;
+sg.fillRect(0, 0, 64, 64);
+const spotTex = new THREE.CanvasTexture(spot);
+const additive = { map: spotTex, color: 0xffc36b, transparent: true, depthWrite: false,
+  blending: THREE.AdditiveBlending, fog: false };
+
+repeat(new THREE.PlaneGeometry(10, 14).rotateX(-Math.PI / 2),
+  new THREE.MeshBasicMaterial({ ...additive, opacity: 0.3 }), row([-5, 5], 0.04, PERIOD));
+
+const halos = new THREE.Points(
+  new THREE.BufferGeometry().setFromPoints(row([-6.8, 6.8], 6.85, PERIOD).map(p => new THREE.Vector3(...p))),
+  new THREE.PointsMaterial({ ...additive, size: 3.2, opacity: 0.8 }));
+halos.frustumCulled = false;
+halos.layers.set(3);                 // GLOW_LAYER
+scenery.add(halos);
+
+// only four real lights (cheap for phones); they move with the scenery
+for (const z of [30, 0, -30, -60]) {
+  const lamp = new THREE.PointLight(0xffc36b, 260, 34, 2);
+  lamp.position.set(0, 6.5, z);
+  scenery.add(lamp);
+}
+
+// ---------- start and finish ----------
+const white = mat(0xffffff), black = mat(0x15171a);
+const lineWhite = neonLit(mat(0xffffff)), lineBlack = neonLit(mat(0x15171a));
+for (const lineZ of [-3, -RACE]) {
+  for (let i = 0; i < 12; i++) for (let j = 0; j < 2; j++)
+    box(1, 0.02, 1, (i + j) % 2 ? lineWhite : lineBlack, -5.5 + i, 0.02, lineZ - j, scene);
+}
+for (const x of [-8, 8]) box(0.5, 7, 0.5, black, x, 3.5, -RACE, scene);
+for (let i = 0; i < 16; i++) for (let j = 0; j < 2; j++)
+  box(1, 0.6, 0.3, (i + j) % 2 ? white : black, -7.5 + i, 6.2 + j * 0.6, -RACE, scene);
+
+// ---------- cars: an original low sports car, built in code ----------
+// ... or your own model: copy a .glb next to this file and write its name here
+const MY_CAR = '';            // e.g. 'my-car.glb' (needs the local server, like the HDR)
+const MY_CAR_TURN = 0;        // degrees; use 180 if it drives backwards, 90 / -90 if sideways
+
+const WHEEL_R = 0.42, WHEEL_SIDES = 32;
+const AXLES = [-1.35, 1.35], TRACK = 0.89;      // wheel positions: front/rear z, half width x
+
+// height of the axle that puts the lowest corner of a turned wheel exactly on the road (y = 0)
+function axleHeight(angle) {
+  const side = Math.PI * 2 / WHEEL_SIDES;
+  const a = angle - Math.PI / 2;
+  return WHEEL_R * Math.cos(a - Math.round(a / side) * side);
+}
+
+// ---------- contact shadows ----------
+// soft-edged black patch; core = how much of it stays fully dark
+function shadowMaterial(core, opacity) {
+  const c = document.createElement('canvas');
+  c.width = c.height = 128;
+  const g = c.getContext('2d');
+  const img = g.createImageData(128, 128);
+  for (let y = 0; y < 128; y++) for (let x = 0; x < 128; x++) {
+    const u = Math.abs(x - 63.5) / 63.5, v = Math.abs(y - 63.5) / 63.5;
+    const d = Math.pow(u ** 4 + v ** 4, 0.25);              // rounded rectangle
+    const t = clamp01((1 - d) / (1 - core));
+    img.data[(y * 128 + x) * 4 + 3] = 255 * t * t * (3 - 2 * t);
+  }
+  g.putImageData(img, 0, 0);
+  return new THREE.MeshBasicMaterial({ map: new THREE.CanvasTexture(c), color: 0x000000, opacity,
+    transparent: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+}
+const bodyShadow = shadowMaterial(0.35, 0.3);   // light, so the neon shows under the car
+const tyreShadow = shadowMaterial(0.3, 0.92);
+
+function addShadow(w, d, material, x, y, z, parent) {
+  const m = new THREE.Mesh(new THREE.PlaneGeometry(w, d).rotateX(-Math.PI / 2), material);
+  m.position.set(x, y, z);
+  parent.add(m);
+  return m;
+}
+
+// ---------- body shape ----------
+// each row: z (nose is -), half width, floor, shoulder height, centre height
+const SHAPE = [
+  [-2.14, 0.62, 0.22, 0.38, 0.40],
+  [-2.00, 0.86, 0.17, 0.52, 0.50],
+  [-1.70, 1.01, 0.16, 0.82, 0.62],
+  [-1.35, 1.05, 0.16, 0.96, 0.70],
+  [-0.90, 0.99, 0.16, 0.86, 0.78],
+  [-0.20, 0.92, 0.16, 0.76, 0.82],
+  [ 0.60, 0.97, 0.16, 0.82, 0.86],
+  [ 1.35, 1.07, 0.18, 1.00, 0.90],
+  [ 1.80, 1.04, 0.24, 0.96, 0.89],
+  [ 2.10, 0.92, 0.34, 0.86, 0.82]
+];
+
+// smooth curve through the rows
+function shapeAt(z) {
+  let i = 0;
+  while (i < SHAPE.length - 2 && z > SHAPE[i + 1][0]) i++;
+  const a = SHAPE[Math.max(0, i - 1)], b = SHAPE[i], c = SHAPE[i + 1], d = SHAPE[Math.min(SHAPE.length - 1, i + 2)];
+  const h = c[0] - b[0], t = clamp01((z - b[0]) / h);
+  return [1, 2, 3, 4].map(k => {
+    const m1 = (c[k] - a[k]) / (c[0] - a[0]) * h, m2 = (d[k] - b[k]) / (d[0] - b[0]) * h;
+    const t2 = t * t, t3 = t2 * t;
+    return (2 * t3 - 3 * t2 + 1) * b[k] + (t3 - 2 * t2 + t) * m1 + (3 * t2 - 2 * t3) * c[k] + (t3 - t2) * m2;
+  });
+}
+
+// right half of the cross section, from the middle of the floor up to the middle of the top
+function section(z) {
+  const [w, floor, shoulder, top] = shapeAt(z);
+  let arch = floor;                                   // cut out the wheel arches
+  for (const axle of AXLES) {
+    const d = Math.abs(z - axle);
+    if (d < 0.51) arch = Math.max(arch, WHEEL_R + Math.sqrt(0.51 * 0.51 - d * d));
+  }
+  const low = Math.min(arch, shoulder - 0.04), inner = Math.min(0.68, w * 0.8);
+  return [
+    [0, floor], [inner, floor], [inner + 0.02, low], [w * 0.97, low],
+    [w, low + (shoulder - low) * 0.4], [w * 0.975, low + (shoulder - low) * 0.8], [w * 0.9, shoulder],
+    [w * 0.74, shoulder - (shoulder - top) * 0.25], [w * 0.5, top - 0.005], [w * 0.25, top], [0, top]
+  ];
+}
+
+// height of the upper surface at a given spot, for placing lights and struts
+function topY(x, z) {
+  const p = section(z).slice(6);
+  const ax = Math.abs(x);
+  for (let i = 0; i < p.length - 1; i++)
+    if (ax <= p[i][0] && ax >= p[i + 1][0])
+      return p[i + 1][1] + (p[i][1] - p[i + 1][1]) * (ax - p[i + 1][0]) / (p[i][0] - p[i + 1][0] || 1);
+  return p[0][1];
+}
+
+// skin a row of half sections into a closed, mirrored solid
+function loft(zs, half) {
+  const rings = zs.map(z => {
+    const h = half(z);
+    return h.concat(h.slice(1, -1).reverse().map(([x, y]) => [-x, y])).map(([x, y]) => [x, y, z]);
+  });
+  const n = rings[0].length, pos = [];
+  const tri = (a, b, c) => pos.push(...a, ...b, ...c);
+  for (let i = 0; i < rings.length - 1; i++) for (let j = 0; j < n; j++) {
+    const a = rings[i][j], b = rings[i][(j + 1) % n], c = rings[i + 1][(j + 1) % n], d = rings[i + 1][j];
+    tri(a, b, c); tri(a, c, d);
+  }
+  for (const [ring, back] of [[rings[0], false], [rings[rings.length - 1], true]]) {
+    const mid = [0, ring.reduce((s, p) => s + p[1], 0) / n, ring[0][2]];
+    for (let j = 0; j < n; j++) back ? tri(mid, ring[j], ring[(j + 1) % n]) : tri(mid, ring[(j + 1) % n], ring[j]);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  return toCreasedNormals(g, 0.75);                  // smooth curves, crisp edges
+}
+const steps = (from, to, n) => Array.from({ length: n + 1 }, (_, i) => from + (to - from) * i / n);
+
+// glass canopy: a rounded dome that rises from the body
+const canopyTop = z => {
+  const rise = z < 0.15 ? Math.sin(clamp01((z + 0.95) / 1.1) * Math.PI / 2) : Math.cos(clamp01((z - 0.15) / 1.35) * Math.PI / 2);
+  return shapeAt(z)[3] - 0.02 + 0.43 * Math.pow(Math.max(0, rise), 0.8);
+};
+function canopy(width, lift) {
+  return z => {
+    const base = shapeAt(z)[3] - 0.08, h = canopyTop(z) - base + lift;
+    const w = width * (0.55 + 0.45 * clamp01((canopyTop(z) - base) / 0.4));
+    return steps(0, Math.PI / 2, 8).map((a, i) => i === 0 ? [w, base]
+      : [w * Math.pow(Math.max(0, Math.cos(a)), 0.7), base + h * Math.pow(Math.sin(a), 0.75)]);
+  };
+}
+
+// a thin glowing strip through a few points
+const strip = (points, radius) => new THREE.TubeGeometry(
+  new THREE.CatmullRomCurve3(points.map(p => new THREE.Vector3(...p))), 24, radius, 6);
+const slab = (w, h, d, x, y, z) => new THREE.BoxGeometry(w, h, d).translate(x, y, z);
+const merge = list => mergeGeometries(list.map(g => g.index ? g.toNonIndexed() : g));
+
+// ---------- shared car parts ----------
+const bodyGeo = loft(steps(-2.14, 2.1, 96), section);
+const glassGeo = loft(steps(-0.95, 1.5, 36), canopy(0.66, 0));
+const roofGeo = loft(steps(-0.02, 0.55, 12), canopy(0.45, 0.012));
+
+// spoiler wing: an aerofoil stretched across the car
+const foil = new THREE.Shape();
+foil.moveTo(-0.22, 0);
+foil.quadraticCurveTo(-0.17, 0.075, 0.02, 0.06);
+foil.lineTo(0.22, 0.045);
+foil.quadraticCurveTo(0.0, -0.02, -0.22, 0);
+const wingGeo = new THREE.ExtrudeGeometry(foil, { depth: 2.0, bevelEnabled: false, curveSegments: 8 })
+  .rotateY(-Math.PI / 2).translate(1.0, 1.27, 1.87);
+
+const trim = [wingGeo.clone()];                     // carbon black parts
+for (const s of [-1, 1]) {
+  trim.push(slab(0.05, 0.22, 0.52, s * 1.02, 1.29, 1.88));                 // wing end plate
+  trim.push(slab(0.05, 0.42, 0.16, s * 0.55, 1.09, 1.82));                 // wing strut
+  trim.push(slab(0.14, 0.13, 1.66, s * 0.95, 0.2, 0));                     // side skirt
+  trim.push(slab(0.24, 0.025, 1.66, s * 0.97, 0.13, 0));                   // skirt lip
+  trim.push(slab(0.2, 0.09, 0.14, s * 0.84, 0.92, -0.55));                 // mirror
+  trim.push(slab(0.14, 0.03, 0.05, s * 0.72, 0.88, -0.55));                // mirror arm
+  trim.push(slab(0.04, 0.17, 0.5, s * 0.955, 0.58, 0.66));                 // side air intake
+}
+trim.push(slab(1.55, 0.05, 0.36, 0, 0.15, -2.04));                         // front splitter
+trim.push(slab(0.9, 0.12, 0.05, 0, 0.3, -2.14));                           // front intake
+trim.push(slab(1.66, 0.34, 0.05, 0, 0.66, 2.105));                         // rear panel
+trim.push(slab(1.3, 0.14, 0.3, 0, 0.3, 1.98));                             // diffuser
+for (const x of [-0.45, -0.15, 0.15, 0.45]) trim.push(slab(0.03, 0.16, 0.34, x, 0.24, 2.02));
+const trimGeo = merge(trim);
+
+const chrome = [];
+for (const x of [-0.3, 0.3])                        // exhaust tips
+  chrome.push(new THREE.CylinderGeometry(0.075, 0.075, 0.12, 14, 1, true).rotateX(Math.PI / 2).translate(x, 0.36, 2.15));
+const chromeGeo = merge(chrome);
+
+const heads = [], tails = [];
+for (const s of [-1, 1]) {
+  const at = (x, z) => [s * x, topY(x, z) + 0.008, z];
+  heads.push(strip([at(0.34, -2.07), at(0.56, -2.0), at(0.72, -1.88), at(0.8, -1.7)], 0.02));
+  tails.push(strip([[s * 0.2, 0.74, 2.138], [s * 0.62, 0.745, 2.138], [s * 0.82, 0.73, 2.135]], 0.022));
+  tails.push(slab(0.22, 0.02, 0.02, s * 0.68, 0.68, 2.135));
+}
+const headGeo = merge(heads), tailGeo = merge(tails);
+
+// ---------- neon tubes: one closed loop under each car ----------
+const neonGeo = new THREE.TubeGeometry(new THREE.CatmullRomCurve3([
+  [0, -2.1], [0.62, -2.06], [0.98, -1.85], [1.06, -1.2], [1.06, 0], [1.06, 1.2], [1.0, 1.9], [0.7, 2.1],
+  [0, 2.13], [-0.7, 2.1], [-1.0, 1.9], [-1.06, 1.2], [-1.06, 0], [-1.06, -1.2], [-0.98, -1.85], [-0.62, -2.06]
+].map(([x, z]) => new THREE.Vector3(x, 0.11, z)), true), 160, 0.03, 8, true);
+const CAR_LAYER = 1, NEON_LAYER = 2;          // used by the bloom and blur passes
+const GLOW_LAYER = 3;                         // soft halos, left out of those passes
+camera.layers.enable(GLOW_LAYER);
+const headHaloMat = new THREE.SpriteMaterial({ ...additive, color: 0xbcd8ff, opacity: 0.8 });
+
+// ---------- alloy wheels ----------
+const lathe = pts => new THREE.LatheGeometry(pts.map(p => new THREE.Vector2(...p)), WHEEL_SIDES).rotateZ(Math.PI / 2);
+const tyreGeo = lathe([[0.3, -0.155], [0.39, -0.165], [WHEEL_R, -0.12], [WHEEL_R, 0.12], [0.39, 0.165], [0.3, 0.155]]);
+const rimParts = [lathe([[0.31, 0.157], [0.285, 0.172], [0.265, 0.15], [0.265, -0.15], [0.31, -0.155]])];
+for (let i = 0; i < 5; i++) for (const off of [-0.11, 0.11])     // five twin spokes, on the +x face
+  rimParts.push(slab(0.035, 0.24, 0.035, 0.12, 0.15, 0).rotateX(i * Math.PI * 2 / 5 + off));
+rimParts.push(new THREE.CylinderGeometry(0.075, 0.085, 0.07, 16).rotateZ(-Math.PI / 2).translate(0.125, 0, 0));
+const rimRight = merge(rimParts), rimLeft = rimRight.clone().rotateY(Math.PI);
+const discGeo = new THREE.CylinderGeometry(0.23, 0.23, 0.04, 24).rotateZ(Math.PI / 2);
+
+const tyre = mat(0x111214, 0.85), alloy = mat(0xd5dae0, 0.25, 1), steel = mat(0x565b61, 0.4, 0.9);
+const caliper = mat(0xd8d8d8, 0.4, 0.3);
+const carbon = mat(0x101113, 0.45, 0.3);
+const glass = new THREE.MeshPhysicalMaterial({ color: 0x04070b, roughness: 0.04, metalness: 0.5, clearcoat: 1 });
+const headGlow = glow(0xdcecff);
+const TAIL_DIM = new THREE.Color(0x9c100c), TAIL_BRAKE = new THREE.Color(0xff5a45);
+const paintMat = color => new THREE.MeshPhysicalMaterial({
+  color, metalness: 0.55, roughness: 0.32, clearcoat: 1, clearcoatRoughness: 0.04 });
+
+function makeCar(color, index) {
+  const car = new THREE.Group(), model = new THREE.Group();
+  car.add(model);
+  const body = new THREE.Group();    // everything that rides on the springs
+  model.add(body);
+  const tailGlow = glow(TAIL_DIM);
+  const paint = paintMat(color);
+  const add = (geo, material, parent = body) => {
+    const m = new THREE.Mesh(geo, material);
+    parent.add(m);
+    return m;
+  };
+  add(bodyGeo, paint); add(roofGeo, paint); add(wingGeo, paint).position.y = 0.012;
+  add(glassGeo, glass); add(trimGeo, carbon); add(chromeGeo, alloy);
+  const head = add(headGeo, headGlow); add(tailGeo, tailGlow);
+
+  const halos = [-0.68, 0.68].map(x => {
+    const h = new THREE.Sprite(headHaloMat);
+    h.position.set(x, 0.72, -2.1);
+    h.scale.setScalar(2);
+    h.layers.set(GLOW_LAYER);
+    body.add(h);
+    return h;
+  });
+
+  const wheels = [], tyreShadows = [];
+  for (const s of [-1, 1]) for (const z of AXLES) {
+    const w = new THREE.Group();
+    add(tyreGeo, tyre, w); add(s > 0 ? rimRight : rimLeft, alloy, w); add(discGeo, steel, w);
+    w.position.set(s * TRACK, axleHeight(0), z);
+    model.add(w);
+    add(slab(0.05, 0.11, 0.2, s * (TRACK + 0.045), 0.5, z + 0.16), caliper);   // does not spin
+    wheels.push({ node: w, grounded: true });
+    tyreShadows.push(addShadow(0.6, 0.85, tyreShadow, s * TRACK, 0.006, z, car));
+  }
+  addShadow(2.8, 5.0, bodyShadow, 0, 0.004, 0, car);        // under the body
+  model.traverse(o => { if (o.isMesh) o.layers.enable(CAR_LAYER); });   // cars can hide the glow
+  const neon = new THREE.Mesh(neonGeo, new THREE.MeshBasicMaterial({ color: neonColors[index], toneMapped: false }));
+  neon.layers.enable(NEON_LAYER);
+  body.add(neon);                    // bolted to the body, so it leans and dips too
+  scene.add(car);
+  return { mesh: car, model, body, neon, head, halos, tailGlow, wheels, tyreShadows, color };
+}
+
+// swap your .glb in for the built-in car: fitted to 4.2 m long, sitting on the road
+function useModel(car, source) {
+  const wrap = new THREE.Group(), holder = source.clone(true);
+  holder.rotation.y += MY_CAR_TURN * Math.PI / 180;
+  wrap.add(holder);
+  let box3 = new THREE.Box3().setFromObject(wrap);
+  const size = box3.getSize(new THREE.Vector3());
+  wrap.scale.setScalar(4.2 / Math.max(size.x, size.z));
+  box3 = new THREE.Box3().setFromObject(wrap);
+  const mid = box3.getCenter(new THREE.Vector3());
+  wrap.position.set(-mid.x, -box3.min.y, -mid.z);
+
+  car.mesh.remove(car.model);
+  car.model = new THREE.Group();
+  car.body = new THREE.Group();      // the wheels are moved out of this below
+  car.body.add(wrap, car.neon, ...car.halos);
+  car.model.add(car.body);
+  car.mesh.add(car.model);
+  car.model.traverse(o => { if (o.isMesh) o.layers.enable(CAR_LAYER); });
+
+  // parts with "wheel" in their name spin
+  const found = [];
+  const search = o => /wheel/i.test(o.name) && !/steering/i.test(o.name) && new THREE.Box3().setFromObject(o).getSize(new THREE.Vector3()).z < 1.5
+    ? found.push(o) : o.children.forEach(search);
+  car.model.position.set(0, 0, 0);
+  const at = car.mesh.position.clone();
+  car.mesh.position.set(0, 0, 0);
+  car.mesh.updateMatrixWorld(true);
+  search(holder);
+  car.wheels = found.map(node => {
+    const pivot = new THREE.Group();
+    new THREE.Box3().setFromObject(node).getCenter(pivot.position);
+    car.model.add(pivot);
+    pivot.updateMatrixWorld();
+    pivot.attach(node);
+    return { node: pivot, grounded: false };
+  });
+  car.tyreShadows.forEach((s, i) => {
+    s.visible = i < car.wheels.length;
+    if (s.visible) s.position.set(car.wheels[i].node.position.x, 0.006, car.wheels[i].node.position.z);
+  });
+  car.mesh.position.copy(at);
+
+  // give each car its own paint: materials named like paint/body, else the most used one
+  const meshes = [], count = new Map();
+  wrap.traverse(o => { if (o.isMesh && !Array.isArray(o.material)) meshes.push(o); });
+  for (const m of meshes) count.set(m.material, (count.get(m.material) || 0) + m.geometry.attributes.position.count);
+  let paints = [...count.keys()].filter(m => /paint|body/i.test(m.name));
+  if (!paints.length) paints = [...count.keys()].sort((a, b) => count.get(b) - count.get(a)).slice(0, 1);
+  const copy = paintMat(car.color);
+  for (const m of meshes) if (paints.includes(m.material)) {
+    if (!m.geometry.attributes.normal) m.geometry.computeVertexNormals();   // some files have none
+    m.material = copy;
+  }
+}
+
+async function loadCarModel() {
+  if (!MY_CAR) return;
+  try {
+    const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
+    const { DRACOLoader } = await import('three/addons/loaders/DRACOLoader.js');
+    const loader = new GLTFLoader().setDRACOLoader(new DRACOLoader()
+      .setDecoderPath('https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/libs/draco/'));
+    const gltf = await loader.loadAsync(MY_CAR);
+    cars.forEach(c => useModel(c, gltf.scene));
+  } catch (e) {
+    console.warn('Could not load ' + MY_CAR + ', keeping the built-in car.', e);
+  }
+}
+
+// index 0 is the player
+const cars = CAR_COLORS.map(makeCar);
+loadCarModel();
+const START = [
+  { x: 0, z: 7, top: 62, acc: 17 },     // you (back of the grid)
+  { x: -4, z: 0, top: 59, acc: 17 },
+  { x: 4, z: 0, top: 60, acc: 16 },
+  { x: 0, z: -2, top: 61, acc: 15 }
+];
+
+let state = 'menu', countdown = 0, raceTime = 0, finishers = 0;
+
+function reset() {
+  cars.forEach((c, i) => {
+    Object.assign(c, START[i], { speed: 0, place: 0, time: 0, target: START[i].x,
+      pitch: 0, pitchV: 0, roll: 0, rollV: 0, braking: false });
+    brakeLevel[i] = 0;
+    c.px = c.x; c.pz = c.z;
+  });
+  raceTime = 0;
+  finishers = 0;
+}
+reset();
+
+// ---------- input ----------
+const keys = { left: false, right: false, up: false, down: false };
+const KEYMAP = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
+
+for (const type of ['keydown', 'keyup']) addEventListener(type, e => {
+  const k = KEYMAP[e.key];
+  if (!k) return;
+  e.preventDefault();
+  keys[k] = type === 'keydown';
+});
+
+document.querySelectorAll('.btn').forEach(b => {
+  const set = on => { keys[b.dataset.key] = on; b.classList.toggle('on', on); };
+  b.addEventListener('pointerdown', e => { e.preventDefault(); b.setPointerCapture(e.pointerId); set(true); });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) b.addEventListener(t, () => set(false));
+  b.addEventListener('contextmenu', e => e.preventDefault());
+});
+
+function releaseAll() {
+  for (const k in keys) keys[k] = false;
+  document.querySelectorAll('.btn').forEach(b => b.classList.remove('on'));
+}
+addEventListener('blur', releaseAll);
+
+if (matchMedia('(pointer: coarse)').matches || 'ontouchstart' in window) document.body.classList.add('touch');
+addEventListener('touchstart', () => document.body.classList.add('touch'), { once: true });
+
+$('go').addEventListener('click', () => {
+  $('go').blur();
+  releaseAll();
+  reset();
+  $('panel').style.display = 'none';
+  state = 'countdown';
+  countdown = 3;
+});
+
+// ---------- game logic ----------
+// suspension: the body is a damped spring in pitch (nose up +) and roll (turning right +)
+const SPRING = 120, DAMPING = 11;
+function suspend(c, speedBefore, dt) {
+  const accel = (c.speed - speedBefore) / dt;
+  const sideways = (c.x - c.px) / dt;
+  const pitchGoal = Math.max(-0.03, Math.min(0.022, accel * 0.0014));
+  const rollGoal = Math.max(-1, Math.min(1, sideways / 8)) * 0.04;
+  c.pitchV += (SPRING * (pitchGoal - c.pitch) - DAMPING * c.pitchV) * dt;
+  c.rollV += (SPRING * (rollGoal - c.roll) - DAMPING * c.rollV) * dt;
+  c.pitch += c.pitchV * dt;
+  c.roll += c.rollV * dt;
+}
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+
+function drivePlayer(c, dt) {
+  if (keys.up) c.speed += c.acc * (1 - 0.6 * c.speed / c.top) * dt;
+  else c.speed -= 5 * dt;
+  if (keys.down) c.speed -= 30 * dt;
+  if (c.speed > c.top) c.speed -= 10 * dt;
+  c.speed = clamp(c.speed, 0, c.top + 1);
+  const steer = (keys.right ? 1 : 0) - (keys.left ? 1 : 0);
+  c.x += steer * 9 * Math.min(1, c.speed / 12) * dt;
+}
+
+// is another car close ahead (or alongside) in this lane?
+function blocker(c, lane) {
+  return cars.find(o => o !== c && Math.abs(o.x - lane) < 2.4 && c.z - o.z > -5 && c.z - o.z < 18);
+}
+
+function driveAI(c, dt) {
+  let ahead = blocker(c, c.target);
+  if (ahead && ahead.speed < c.speed + 2) {
+    const free = LANES.filter(l => Math.abs(l - c.x) < 5 && !blocker(c, l));
+    if (free.length) { c.target = free[0]; ahead = null; }
+  }
+  const goal = ahead && c.z > ahead.z ? Math.min(c.top, ahead.speed) : c.top;
+  c.braking = c.speed > goal + 0.5;
+  if (c.speed < goal) c.speed = Math.min(goal, c.speed + c.acc * (1 - 0.6 * c.speed / c.top) * dt);
+  else c.speed = Math.max(goal, c.speed - 20 * dt);
+  c.x += clamp(c.target - c.x, -5 * dt, 5 * dt);
+}
+
+function collide() {
+  for (let i = 0; i < 4; i++) for (let j = i + 1; j < 4; j++) {
+    const a = cars[i], b = cars[j];
+    const ox = 2.1 - Math.abs(a.x - b.x), oz = 4.2 - Math.abs(a.z - b.z);
+    if (ox <= 0 || oz <= 0) continue;
+    if (ox < oz) {                       // side by side: push apart
+      const s = a.x < b.x ? -1 : 1;
+      a.x += s * ox / 2; b.x -= s * ox / 2;
+    } else {                             // nose to tail: rear car slows
+      const front = a.z < b.z ? a : b, rear = front === a ? b : a;
+      front.z -= oz / 2; rear.z += oz / 2;
+      if (rear.speed > front.speed) {
+        const v = front.speed;
+        front.speed += (rear.speed - v) * 0.3;
+        rear.speed = v * 0.95;
+      }
+    }
+  }
+}
+
+function step(dt) {
+  for (const c of cars) { c.px = c.x; c.pz = c.z; }
+  if (state === 'countdown') {
+    countdown -= dt;
+    if (countdown <= 0) state = 'race';
+    return;
+  }
+  if (state === 'menu') return;
+  raceTime += dt;
+  const speeds = cars.map(c => c.speed);
+  cars.forEach((c, i) => {
+    if (c.place) c.speed = Math.max(0, c.speed - 14 * dt);   // slow down after the line
+    else if (i === 0) drivePlayer(c, dt);
+    else driveAI(c, dt);
+    if (c.place) c.braking = c.speed > 0;
+    else if (i === 0) c.braking = keys.down;
+    c.z -= c.speed * dt;
+  });
+  collide();
+  for (const c of cars) {
+    if (Math.abs(c.x) > EDGE) {          // guardrail
+      c.x = clamp(c.x, -EDGE, EDGE);
+      c.speed = Math.max(0, c.speed - 14 * dt);
+    }
+    if (!c.place && c.z <= -RACE) { c.place = ++finishers; c.time = raceTime; }
+  }
+  cars.forEach((c, i) => suspend(c, speeds[i], dt));
+  if (state === 'race' && cars[0].place) finish();
+}
+
+function finish() {
+  state = 'done';
+  releaseAll();
+  const me = cars[0];
+  $('title').textContent = me.place === 1 ? 'You win!' : 'You finished ' + ['', '1st', '2nd', '3rd', '4th'][me.place];
+  $('text').textContent = 'Your time: ' + me.time.toFixed(2) + ' s';
+  $('go').textContent = 'Race again';
+  setTimeout(() => { if (state === 'done') $('panel').style.display = 'flex'; }, 900);
+}
+
+// ---------- bloom on the neon only ----------
+// the tubes are drawn alone into a small picture, blurred, and added on top of the frame
+const target = (samples = 0) => new THREE.WebGLRenderTarget(1, 1, { type: THREE.HalfFloatType, samples });
+const neonRT = target(4);
+const blurA = target(), blurB = target(), wideA = target(), wideB = target();
+const hideMat = new THREE.MeshBasicMaterial({ color: 0x000000, fog: false });
+
+const quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+const quadVS = 'varying vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }';
+const quad = new THREE.Mesh(new THREE.PlaneGeometry(2, 2));
+const blurMat = new THREE.ShaderMaterial({
+  uniforms: { map: { value: null }, dir: { value: new THREE.Vector2() } },
+  vertexShader: quadVS, depthTest: false, depthWrite: false,
+  fragmentShader: `
+    uniform sampler2D map; uniform vec2 dir; varying vec2 vUv;
+    void main() {
+      vec3 sum = vec3(0.0); float total = 0.0;
+      for (int i = -6; i <= 6; i++) {
+        float w = exp(-float(i * i) / 14.0);
+        sum += texture2D(map, vUv + dir * float(i)).rgb * w; total += w;
+      }
+      gl_FragColor = vec4(sum / total, 1.0);
+    }`
+});
+const addMat = new THREE.ShaderMaterial({
+  uniforms: { near: { value: blurB.texture }, wide: { value: wideB.texture }, strength: { value: BLOOM } },
+  vertexShader: quadVS, depthTest: false, depthWrite: false, transparent: true, blending: THREE.AdditiveBlending,
+  fragmentShader: `
+    uniform sampler2D near, wide; uniform float strength; varying vec2 vUv;
+    void main() {
+      vec3 c = texture2D(near, vUv).rgb * 1.6 + texture2D(wide, vUv).rgb * 1.8;
+      gl_FragColor = vec4(pow(c, vec3(0.75)) * strength, 1.0);
+    }`
+});
+
+// sizes follow CSS pixels, so the glow looks the same on every screen
+let bloomW = 0, bloomH = 0;
+function sizeBloom() {
+  if (bloomW === innerWidth && bloomH === innerHeight) return;
+  bloomW = innerWidth; bloomH = innerHeight;
+  const set = (rt, d) => rt.setSize(Math.max(1, Math.round(bloomW / d)), Math.max(1, Math.round(bloomH / d)));
+  set(neonRT, 1); set(blurA, 2); set(blurB, 2); set(wideA, 6); set(wideB, 6);
+}
+
+function pass(material, to) {
+  quad.material = material;
+  renderer.setRenderTarget(to);
+  renderer.render(quad, quadCam);
+}
+function blur(from, via, to) {
+  blurMat.uniforms.map.value = from.texture;
+  blurMat.uniforms.dir.value.set(1 / via.width, 0);
+  pass(blurMat, via);
+  blurMat.uniforms.map.value = via.texture;
+  blurMat.uniforms.dir.value.set(0, 1 / to.height);
+  pass(blurMat, to);
+}
+
+function renderBloom() {
+  sizeBloom();
+  const background = scene.background, layers = camera.layers.mask;
+  scene.background = null;
+  renderer.setRenderTarget(neonRT);
+  renderer.clear();
+  renderer.autoClear = false;
+  scene.overrideMaterial = hideMat;           // cars in black, so they block the tubes behind
+  camera.layers.set(CAR_LAYER);
+  renderer.render(scene, camera);
+  scene.overrideMaterial = null;
+  camera.layers.set(NEON_LAYER);
+  renderer.render(scene, camera);
+  camera.layers.mask = layers;
+  scene.background = background;
+
+  blur(neonRT, blurA, blurB);
+  blur(blurB, wideA, wideB);
+  pass(addMat, null);                         // add the glow over the finished frame
+  renderer.autoClear = true;
+}
+
+// ---------- speed effects: one switch for slow phones ----------
+// covers motion blur, the wider view, camera shake and headlight bloom
+let speedFx = true;
+try { speedFx = localStorage.getItem('speedFx') !== 'off'; } catch (e) {}
+function setSpeedFx(on) {
+  speedFx = on;
+  $('fx').textContent = 'Speed FX: ' + (on ? 'on' : 'off');
+  $('fx').setAttribute('aria-pressed', on);
+  for (const c of cars) {
+    c.halos.forEach(h => h.visible = on);
+    on ? c.head.layers.enable(NEON_LAYER) : c.head.layers.disable(NEON_LAYER);
+  }
+  try { localStorage.setItem('speedFx', on ? 'on' : 'off'); } catch (e) {}
+}
+$('fx').addEventListener('click', () => { $('fx').blur(); setSpeedFx(!speedFx); });
+setSpeedFx(speedFx);
+
+// ---------- motion blur ----------
+// The frame is drawn as usual, copied, then smeared along the way each point moves past
+// the camera. A second small picture holds the depth, and marks the cars so they stay sharp.
+const SHUTTER = 0.032;       // seconds of travel in the blur at top speed
+let shot = null;
+const shotSize = new THREE.Vector2();
+const depthRT = new THREE.WebGLRenderTarget(1, 1, { depthTexture: new THREE.DepthTexture(1, 1) });
+const maskOff = new THREE.MeshBasicMaterial({ color: 0x000000, fog: false });
+const maskOn = new THREE.MeshBasicMaterial({ color: 0xffffff, fog: false });
+
+const motionMat = new THREE.ShaderMaterial({
+  uniforms: {
+    frame: { value: null }, mask: { value: depthRT.texture }, depth: { value: depthRT.depthTexture },
+    toWorld: { value: new THREE.Matrix4() }, toScreen: { value: new THREE.Matrix4() }, travel: { value: 0 }
+  },
+  vertexShader: quadVS, depthTest: false, depthWrite: false,
+  fragmentShader: `
+    uniform sampler2D frame, mask, depth;
+    uniform mat4 toWorld, toScreen;
+    uniform float travel;
+    varying vec2 vUv;
+    void main() {
+      vec4 sharp = texture2D(frame, vUv);
+      gl_FragColor = sharp;
+      float d = texture2D(depth, vUv).r;
+      if (d >= 1.0 || texture2D(mask, vUv).r > 0.5) return;     // sky and cars
+      vec4 world = toWorld * vec4(vec3(vUv, d) * 2.0 - 1.0, 1.0);
+      world /= world.w;
+      vec4 before = toScreen * vec4(world.xy, world.z - travel, 1.0);
+      vec2 move = vUv - (before.xy / before.w * 0.5 + 0.5);
+      move *= min(1.0, 0.09 / max(length(move), 0.0001));
+      vec3 sum = sharp.rgb; float total = 1.0;
+      for (int i = 0; i < 12; i++) {
+        vec2 at = vUv + move * ((float(i) + 0.5) / 12.0 - 0.5);
+        float w = 1.0 - step(0.05, texture2D(mask, at).r);       // never smear a car onto the road
+        sum += texture2D(frame, at).rgb * w; total += w;
+      }
+      gl_FragColor = vec4(sum / total, 1.0);
+    }`
+});
+
+function renderMotionBlur(travel) {
+  renderer.getDrawingBufferSize(shotSize);
+  if (!shot || shot.image.width !== shotSize.x || shot.image.height !== shotSize.y) {
+    if (shot) shot.dispose();
+    shot = new THREE.FramebufferTexture(shotSize.x, shotSize.y);
+    shot.minFilter = shot.magFilter = THREE.LinearFilter;
+    motionMat.uniforms.frame.value = shot;
+    depthRT.setSize(innerWidth, innerHeight);
+  }
+  renderer.copyFramebufferToTexture(new THREE.Vector2(), shot);
+
+  const background = scene.background, layers = camera.layers.mask;
+  scene.background = null;
+  renderer.setRenderTarget(depthRT);
+  renderer.clear();
+  renderer.autoClear = false;
+  camera.layers.set(0);
+  scene.overrideMaterial = maskOff;
+  renderer.render(scene, camera);
+  camera.layers.set(CAR_LAYER);
+  scene.overrideMaterial = maskOn;
+  renderer.render(scene, camera);
+  scene.overrideMaterial = null;
+  scene.background = background;
+  camera.layers.mask = layers;
+  renderer.autoClear = true;
+
+  const u = motionMat.uniforms;
+  u.toScreen.value.multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse);
+  u.toWorld.value.copy(u.toScreen.value).invert();
+  u.travel.value = travel;
+  pass(motionMat, null);
+}
+
+// ---------- drawing ----------
+let last = performance.now(), acc = 0, camX = 0, goTimer = 0;
+const shown = {};
+function setText(id, value) {       // only touch the page when text changes
+  if (shown[id] !== value) { $(id).textContent = value; shown[id] = value; }
+}
+
+function frame(now) {
+  const dt = Math.min(0.05, (now - last) / 1000);
+  last = now;
+  acc += dt;
+  while (acc >= STEP) { step(STEP); acc -= STEP; }
+  const t = acc / STEP;              // blend between physics steps
+
+  for (const c of cars) {
+    const x = c.px + (c.x - c.px) * t, z = c.pz + (c.z - c.pz) * t;
+    c.mesh.position.set(x, 0, z);
+    const i = cars.indexOf(c);
+    carLights[i].set(x, z);
+
+    // small bounce, only above about 100 km/h
+    const rough = clamp((c.speed - 28) / 30, 0, 1);
+    const bounce = rough * 0.012 * (0.7 * Math.sin(raceTime * 23 + i * 2) + 0.3 * Math.sin(raceTime * 37 + i * 5));
+    // lean about a point half a metre up, not about the road
+    c.body.rotation.set(c.pitch, 0, c.roll);
+    c.body.position.set(0.5 * Math.sin(c.roll),
+      bounce + 0.5 * (2 - Math.cos(c.roll) - Math.cos(c.pitch)), -0.5 * Math.sin(c.pitch));
+
+    brakeLevel[i] += ((c.braking ? 1 : 0) - brakeLevel[i]) * (1 - Math.exp(-30 * dt));
+    c.tailGlow.color.lerpColors(TAIL_DIM, TAIL_BRAKE, brakeLevel[i]);
+    for (const w of c.wheels) {
+      w.node.rotation.x -= c.speed * dt / WHEEL_R;
+      if (w.grounded) w.node.position.y = axleHeight(w.node.rotation.x);
+    }
+  }
+
+  const me = cars[0].mesh.position;
+  camX += (me.x * 0.75 - camX) * (1 - Math.exp(-8 * dt));
+  camera.position.set(camX, 4.8, me.z + 9.5);
+  camera.lookAt(camX, 1.2, me.z - 10);
+
+  // 0 below about 70 km/h, 1 near top speed
+  const fast = speedFx ? THREE.MathUtils.smoothstep(cars[0].speed, 20, 60) : 0;
+  widen += (fast * 8 - widen) * (1 - Math.exp(-3 * dt));
+  if (!speedFx) widen = 0;
+  if (camera.fov !== baseFov + widen) {
+    camera.fov = baseFov + widen;
+    camera.updateProjectionMatrix();
+  }
+  const sec = now / 1000, shake = 0.012 * fast * fast;     // very small
+  camera.position.x += shake * (Math.sin(sec * 47) + 0.5 * Math.sin(sec * 83));
+  camera.position.y += shake * (Math.sin(sec * 59) + 0.5 * Math.sin(sec * 97));
+
+  ground.position.z = me.z;
+  scenery.position.z = Math.floor(me.z / PERIOD) * PERIOD;
+
+  const place = cars[0].place || 1 + cars.slice(1).filter(c => c.place || c.z < cars[0].z).length;
+  setText('pos', 'Place ' + place + '/4');
+  setText('dist', Math.max(0, Math.ceil(RACE + cars[0].z)) + ' m');
+  setText('speed', Math.round(cars[0].speed * 3.6) + ' km/h');
+
+  if (state === 'countdown') { setText('count', String(Math.ceil(countdown))); goTimer = 0.8; }
+  else if (goTimer > 0) { goTimer -= dt; setText('count', goTimer > 0 ? 'GO!' : ''); }
+
+  renderer.render(scene, camera);
+  if (fast > 0.01) renderMotionBlur(cars[0].speed * SHUTTER * fast);
+  if (BLOOM > 0) renderBloom();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
